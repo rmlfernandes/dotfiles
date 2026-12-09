@@ -1,0 +1,4 @@
+gui:
+  nerdFontsVersion: "3" # file icons (needs a Nerd Font)
+os:
+  editPreset: "nvim"

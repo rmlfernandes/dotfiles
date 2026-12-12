@@ -115,6 +115,11 @@ export interface RoutingInput {
 	config: ConfigLoadResult;
 	/** Shown in errors; defaults to `ROUTING_CONFIG_PATH`. */
 	configPath?: string;
+	/**
+	 * Result of the health check of `local.baseUrl`; only read when `wantsLocal` is true.
+	 * Undefined counts as unhealthy.
+	 */
+	localHealthy?: boolean;
 }
 
 export interface RoutingDecision {
@@ -126,25 +131,52 @@ export interface RoutingDecision {
 	/** Level that chose the model; undefined when the level did not apply. */
 	level?: Level;
 	readOnly: boolean;
+	/** True when `model` is the local model; a failed run is then retried on `fallback`. */
+	local?: boolean;
+	/** Cloud model and thinking to retry on when the local run fails. Set only when `local`. */
+	fallback?: { model: string; thinking: Thinking };
+	/** True when local was configured but unhealthy, so the cloud light model was chosen instead. */
+	fellBack: boolean;
 }
 
 export type RoutingResult = RoutingDecision | { ok: false; error: string };
 
 /**
+ * True when the call could run on the local model: level `light`, `readOnly`,
+ * and `local.model` set. Only then is the health check worth doing.
+ */
+export function wantsLocal(call: RoutingCall, config: RoutingConfig): boolean {
+	return call.level === "light" && call.readOnly === true && Boolean(config.local?.model);
+}
+
+export interface LevelChoice {
+	model: string;
+	thinking: Thinking;
+	local?: boolean;
+	fallback?: { model: string; thinking: Thinking };
+	fellBack?: boolean;
+}
+
+/**
  * Model and thinking for a level.
  *
- * Every level goes through here. Extension point for the local model
- * (task-2): the light level may pick `config.local` when the call is
- * read-only and the local server is up.
+ * Every level goes through here. A light read-only call uses `config.local.model`
+ * when it is set and the local server is healthy; otherwise the cloud light model,
+ * with `fellBack` when local was set but unhealthy. Local runs keep the light
+ * level's thinking.
  */
 export function resolveLevelModel(
 	level: Level,
 	config: RoutingConfig,
-	_call: RoutingCall,
-): { model: string; thinking: Thinking } | undefined {
+	call: RoutingCall,
+	localHealthy?: boolean,
+): LevelChoice | undefined {
 	const entry = config.levels[level];
 	if (!entry) return undefined;
-	return { model: entry.model, thinking: entry.thinking };
+	const cloud = { model: entry.model, thinking: entry.thinking };
+	if (!wantsLocal(call, config)) return cloud;
+	if (localHealthy !== true) return { ...cloud, fellBack: true };
+	return { model: config.local?.model as string, thinking: entry.thinking, local: true, fallback: cloud };
 }
 
 function resolveTools(readOnly: boolean, agentTools: string[] | undefined): string[] | undefined {
@@ -171,7 +203,7 @@ export function decideRouting(input: RoutingInput): RoutingResult {
 	}
 
 	const callModel = call.model?.trim() || undefined;
-	if (callModel) return { ok: true, model: callModel, tools, readOnly };
+	if (callModel) return { ok: true, model: callModel, tools, readOnly, fellBack: false };
 
 	if (call.level) {
 		const configPath = input.configPath ?? ROUTING_CONFIG_PATH;
@@ -181,18 +213,31 @@ export function decideRouting(input: RoutingInput): RoutingResult {
 		if (!input.config.ok) {
 			return { ok: false, error: `Cannot use level "${call.level}": ${input.config.error}` };
 		}
-		const chosen = resolveLevelModel(call.level, input.config.config, call);
+		const chosen = resolveLevelModel(call.level, input.config.config, call, input.localHealthy);
 		if (!chosen) {
 			return {
 				ok: false,
 				error: `Cannot use level "${call.level}": routing config ${configPath} has no levels.${call.level}`,
 			};
 		}
-		return { ok: true, model: chosen.model, thinking: chosen.thinking, tools, level: call.level, readOnly };
+		const decision: RoutingDecision = {
+			ok: true,
+			model: chosen.model,
+			thinking: chosen.thinking,
+			tools,
+			level: call.level,
+			readOnly,
+			fellBack: chosen.fellBack === true,
+		};
+		if (chosen.local) {
+			decision.local = true;
+			decision.fallback = chosen.fallback;
+		}
+		return decision;
 	}
 
 	const agentModel = agent.model?.trim() || undefined;
-	if (agentModel) return { ok: true, model: agentModel, tools, readOnly };
+	if (agentModel) return { ok: true, model: agentModel, tools, readOnly, fellBack: false };
 
-	return { ok: true, model: session.model, thinking: session.thinking, tools, readOnly };
+	return { ok: true, model: session.model, thinking: session.thinking, tools, readOnly, fellBack: false };
 }

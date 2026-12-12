@@ -11,6 +11,7 @@ import {
 	READ_ONLY_TOOLS,
 	ROUTING_CONFIG_PATH,
 	type RoutingInput,
+	wantsLocal,
 } from "./routing.ts";
 
 const CONFIG_TEXT = JSON.stringify({
@@ -48,6 +49,7 @@ describe("decideRouting", () => {
 			thinking: "low",
 			tools: undefined,
 			readOnly: false,
+			fellBack: false,
 		});
 	});
 
@@ -131,6 +133,84 @@ describe("decideRouting", () => {
 		assert.ok(!result.ok && result.error.includes("/x/routing.json") && result.error.includes("strong"));
 		const ok = decideRouting(input({ call: { level: "normal" }, config }));
 		assert.ok(ok.ok);
+	});
+});
+
+describe("local model", () => {
+	const localRouting = parseRoutingConfig(
+		JSON.stringify({
+			levels: JSON.parse(CONFIG_TEXT).levels,
+			local: { model: "llama.cpp/small", baseUrl: "http://127.0.0.1:9931" },
+		}),
+	);
+	const LOCAL_CONFIG: ConfigLoadResult = { ok: true, config: localRouting };
+	const lightReadOnly = { level: "light" as const, readOnly: true };
+
+	it("light + readOnly uses local when set and healthy, with the cloud light model as fallback", () => {
+		const result = decideRouting(input({ call: lightReadOnly, config: LOCAL_CONFIG, localHealthy: true }));
+		assert.ok(result.ok);
+		assert.equal(result.model, "llama.cpp/small");
+		assert.equal(result.thinking, "medium");
+		assert.equal(result.local, true);
+		assert.deepEqual(result.fallback, { model: "p/light", thinking: "medium" });
+		assert.equal(result.fellBack, false);
+		assert.deepEqual(result.tools, READ_ONLY_TOOLS);
+	});
+
+	it("local null: cloud light model, no fallback flag", () => {
+		assert.equal(wantsLocal(lightReadOnly, parseRoutingConfig(CONFIG_TEXT)), false);
+		const result = decideRouting(input({ call: lightReadOnly, localHealthy: true }));
+		assert.ok(result.ok);
+		assert.equal(result.model, "p/light");
+		assert.equal(result.local, undefined);
+		assert.equal(result.fellBack, false);
+	});
+
+	it("no local section: cloud light model", () => {
+		const config: ConfigLoadResult = {
+			ok: true,
+			config: parseRoutingConfig(JSON.stringify({ levels: JSON.parse(CONFIG_TEXT).levels })),
+		};
+		const result = decideRouting(input({ call: lightReadOnly, config, localHealthy: true }));
+		assert.ok(result.ok);
+		assert.equal(result.model, "p/light");
+		assert.equal(result.fellBack, false);
+	});
+
+	for (const localHealthy of [false, undefined]) {
+		it(`local set but unhealthy (${localHealthy}): cloud light model with fellBack`, () => {
+			const result = decideRouting(input({ call: lightReadOnly, config: LOCAL_CONFIG, localHealthy }));
+			assert.ok(result.ok);
+			assert.equal(result.model, "p/light");
+			assert.equal(result.thinking, "medium");
+			assert.equal(result.local, undefined);
+			assert.equal(result.fallback, undefined);
+			assert.equal(result.fellBack, true);
+		});
+	}
+
+	for (const call of [
+		{ level: "light" as const },
+		{ level: "light" as const, readOnly: false },
+		{ level: "normal" as const, readOnly: true },
+		{ level: "strong" as const, readOnly: true },
+		{ level: "normal" as const },
+		{ readOnly: true },
+		{ model: "c/call", level: "light" as const, readOnly: true },
+	]) {
+		it(`never local: ${JSON.stringify(call)}`, () => {
+			const result = decideRouting(input({ call, config: LOCAL_CONFIG, localHealthy: true }));
+			assert.ok(result.ok);
+			assert.notEqual(result.model, "llama.cpp/small");
+			assert.equal(result.local, undefined);
+			assert.equal(result.fellBack, false);
+		});
+	}
+
+	it("wantsLocal only for light + readOnly with local.model set", () => {
+		assert.equal(wantsLocal(lightReadOnly, localRouting), true);
+		assert.equal(wantsLocal({ level: "light" }, localRouting), false);
+		assert.equal(wantsLocal({ level: "normal", readOnly: true }, localRouting), false);
 	});
 });
 

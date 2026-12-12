@@ -34,7 +34,15 @@ import {
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
-import { type ConfigLoadResult, decideRouting, LEVELS, type Level, loadRoutingConfig } from "./routing.ts";
+import { checkLocalHealth, memoizeHealthCheck } from "./local.ts";
+import {
+	type ConfigLoadResult,
+	decideRouting,
+	LEVELS,
+	type Level,
+	loadRoutingConfig,
+	wantsLocal,
+} from "./routing.ts";
 
 const MAX_PARALLEL_TASKS = 8;
 const MAX_CONCURRENCY = 4;
@@ -60,7 +68,7 @@ function formatUsageStats(
 		turns?: number;
 	},
 	model?: string,
-	level?: string,
+	route?: string,
 ): string {
 	const parts: string[] = [];
 	if (usage.turns) parts.push(`${usage.turns} turn${usage.turns > 1 ? "s" : ""}`);
@@ -72,9 +80,18 @@ function formatUsageStats(
 	if (usage.contextTokens && usage.contextTokens > 0) {
 		parts.push(`ctx:${formatTokens(usage.contextTokens)}`);
 	}
-	if (model) parts.push(level ? `${model} (${level})` : model);
-	else if (level) parts.push(`(${level})`);
+	if (model) parts.push(route ? `${model} (${route})` : model);
+	else if (route) parts.push(`(${route})`);
 	return parts.join(" ");
+}
+
+/** Level plus where it ran, for the result line: `light`, `light, local`, `light, local → fallback`. */
+function formatRoute(result: { level?: string; local?: boolean; fellBack?: boolean }): string | undefined {
+	const parts: string[] = [];
+	if (result.level) parts.push(result.level);
+	if (result.fellBack) parts.push("local → fallback");
+	else if (result.local) parts.push("local");
+	return parts.length > 0 ? parts.join(", ") : undefined;
 }
 
 function formatToolCall(
@@ -167,8 +184,15 @@ interface SingleResult {
 	/** Level that chose the model (unset when the call's `model` or the session model was used). */
 	level?: Level;
 	readOnly?: boolean;
-	/** True when the run was retried on a fallback model. Always false for now. */
+	/** True when the result ran on the local model (and did not fall back). */
+	local?: boolean;
+	/**
+	 * True when local was wanted but the cloud light model ran instead: the local
+	 * server was unhealthy, or the local run failed and was retried.
+	 */
 	fellBack?: boolean;
+	/** Why the local run failed, when it was retried on the fallback model. */
+	localError?: string;
 	stopReason?: string;
 	errorMessage?: string;
 	terminationSignal?: NodeJS.Signals;
@@ -324,6 +348,8 @@ interface DispatchDefaults {
 	thinkingLevel?: ThinkingLevel;
 	/** `routing.json`, read once per tool call. */
 	routingConfig: ConfigLoadResult;
+	/** Health check of `local.baseUrl`, memoized per tool call. */
+	checkLocal: () => Promise<boolean>;
 }
 
 /** What a call asks for; turned into model, thinking and tools by `routing.ts`. */
@@ -559,11 +585,18 @@ async function runSingleAgentUnlogged(
 		);
 	}
 
+	const routingConfig = dispatchDefaults.routingConfig;
+	// Only light + readOnly calls with `local.model` set pay for the health check.
+	const localHealthy =
+		!resolvedAgent.routing.model && routingConfig.ok && wantsLocal(resolvedAgent.routing, routingConfig.config)
+			? await dispatchDefaults.checkLocal()
+			: undefined;
 	const routing = decideRouting({
 		call: resolvedAgent.routing,
 		agent: { model: agent.model, tools: agent.tools },
 		session: { model: dispatchDefaults.model, thinking: dispatchDefaults.thinkingLevel },
-		config: dispatchDefaults.routingConfig,
+		config: routingConfig,
+		localHealthy,
 	});
 	if (!routing.ok) {
 		const failed = createUnstartedResult(agentName, task, step, "failed", routing.error);
@@ -589,7 +622,8 @@ async function runSingleAgentUnlogged(
 		model,
 		level: routing.level,
 		readOnly: routing.readOnly,
-		fellBack: false,
+		local: routing.local === true,
+		fellBack: routing.fellBack,
 		step,
 	};
 
@@ -626,34 +660,36 @@ async function runSingleAgentUnlogged(
 		}
 
 		emitUpdate();
-		const outcome = await spawnPiProcess(
+		let outcome = await spawnPiProcess(
 			buildArgs(model, routing.thinking),
 			effectiveCwd,
 			signal,
 			currentResult,
 			emitUpdate,
 		);
-		currentResult.exitCode = outcome.code;
-		currentResult.terminationSignal = outcome.signal ?? undefined;
+		applyOutcome(currentResult, outcome);
 
-		if (outcome.wasAborted) {
-			currentResult.status = "aborted";
-			currentResult.errorMessage ||= "Subagent was aborted";
-		} else if (outcome.spawnError) {
-			currentResult.status = "failed";
-			currentResult.errorMessage = `Failed to spawn subagent: ${outcome.spawnError.message}`;
-		} else if (outcome.signal) {
-			currentResult.status = "failed";
-			currentResult.errorMessage ||= `Subagent terminated by signal ${outcome.signal}`;
-		} else if (outcome.code !== 0) {
-			currentResult.status = "failed";
-			currentResult.errorMessage ||= `Subagent exited with code ${outcome.code}`;
-		} else if (currentResult.stopReason === "aborted") {
-			currentResult.status = "aborted";
-		} else if (currentResult.stopReason === "error") {
-			currentResult.status = "failed";
-		} else {
-			currentResult.status = "completed";
+		// A failed local run is retried once on the cloud light model with the same tools and
+		// thinking. Aborted runs (user cancel) are not retried. "No output" counts as failed here.
+		const localFailed =
+			currentResult.status === "failed" ||
+			(currentResult.status === "completed" && !getFinalOutput(currentResult.messages).trim());
+		if (routing.local && routing.fallback && localFailed && !signal?.aborted) {
+			const localError = getFailureSummary(currentResult);
+			resetForRetry(currentResult);
+			currentResult.model = routing.fallback.model;
+			currentResult.local = false;
+			currentResult.fellBack = true;
+			currentResult.localError = localError;
+			emitUpdate();
+			outcome = await spawnPiProcess(
+				buildArgs(routing.fallback.model, routing.fallback.thinking),
+				effectiveCwd,
+				signal,
+				currentResult,
+				emitUpdate,
+			);
+			applyOutcome(currentResult, outcome);
 		}
 		return currentResult;
 	} finally {
@@ -671,6 +707,44 @@ async function runSingleAgentUnlogged(
 				/* ignore */
 			}
 		}
+	}
+}
+
+/** Clear what one run wrote into a result, so the same result can hold a fallback run. */
+function resetForRetry(result: SingleResult): void {
+	result.status = "running";
+	result.exitCode = null;
+	result.messages = [];
+	result.stderr = "";
+	result.usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 };
+	result.stopReason = undefined;
+	result.errorMessage = undefined;
+	result.terminationSignal = undefined;
+}
+
+/** Set status, exit code and error of a result from how its process ended. */
+function applyOutcome(currentResult: SingleResult, outcome: ProcessOutcome): void {
+	currentResult.exitCode = outcome.code;
+	currentResult.terminationSignal = outcome.signal ?? undefined;
+
+	if (outcome.wasAborted) {
+		currentResult.status = "aborted";
+		currentResult.errorMessage ||= "Subagent was aborted";
+	} else if (outcome.spawnError) {
+		currentResult.status = "failed";
+		currentResult.errorMessage = `Failed to spawn subagent: ${outcome.spawnError.message}`;
+	} else if (outcome.signal) {
+		currentResult.status = "failed";
+		currentResult.errorMessage ||= `Subagent terminated by signal ${outcome.signal}`;
+	} else if (outcome.code !== 0) {
+		currentResult.status = "failed";
+		currentResult.errorMessage ||= `Subagent exited with code ${outcome.code}`;
+	} else if (currentResult.stopReason === "aborted") {
+		currentResult.status = "aborted";
+	} else if (currentResult.stopReason === "error") {
+		currentResult.status = "failed";
+	} else {
+		currentResult.status = "completed";
 	}
 }
 
@@ -758,6 +832,10 @@ export default function (pi: ExtensionAPI) {
 				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
 				thinkingLevel: ctx.thinkingLevel,
 				routingConfig: loadRoutingConfig(),
+				checkLocal: memoizeHealthCheck(async () => {
+					const config = dispatchDefaults.routingConfig;
+					return config.ok && config.config.local ? checkLocalHealth(config.config.local.baseUrl) : false;
+				}),
 			};
 			const discovery = discoverAgents(ctx.cwd, agentScope);
 			const agents = discovery.agents;
@@ -1133,6 +1211,8 @@ export default function (pi: ExtensionAPI) {
 					if (r.terminationSignal)
 						container.addChild(new Text(theme.fg("error", `Signal: ${r.terminationSignal}`), 0, 0));
 					if (r.stderr.trim()) container.addChild(new Text(theme.fg("error", `stderr: ${r.stderr.trim()}`), 0, 0));
+					if (r.localError)
+						container.addChild(new Text(theme.fg("warning", `Local run failed: ${r.localError}`), 0, 0));
 					container.addChild(new Spacer(1));
 					container.addChild(new Text(theme.fg("muted", "─── Task ───"), 0, 0));
 					container.addChild(new Text(theme.fg("dim", r.task), 0, 0));
@@ -1156,7 +1236,7 @@ export default function (pi: ExtensionAPI) {
 							container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
 						}
 					}
-					const usageStr = formatUsageStats(r.usage, r.model, r.level);
+					const usageStr = formatUsageStats(r.usage, r.model, formatRoute(r));
 					if (usageStr) {
 						container.addChild(new Spacer(1));
 						container.addChild(new Text(theme.fg("dim", usageStr), 0, 0));
@@ -1173,7 +1253,7 @@ export default function (pi: ExtensionAPI) {
 					text += `\n${renderDisplayItems(displayItems, COLLAPSED_ITEM_COUNT)}`;
 					if (displayItems.length > COLLAPSED_ITEM_COUNT) text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
 				}
-				const usageStr = formatUsageStats(r.usage, r.model, r.level);
+				const usageStr = formatUsageStats(r.usage, r.model, formatRoute(r));
 				if (usageStr) text += `\n${theme.fg("dim", usageStr)}`;
 				return new Text(text, 0, 0);
 			}
@@ -1261,7 +1341,7 @@ export default function (pi: ExtensionAPI) {
 							container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
 						}
 
-						const stepUsage = formatUsageStats(r.usage, r.model, r.level);
+						const stepUsage = formatUsageStats(r.usage, r.model, formatRoute(r));
 						if (stepUsage) container.addChild(new Text(theme.fg("dim", stepUsage), 0, 0));
 					}
 
@@ -1356,7 +1436,7 @@ export default function (pi: ExtensionAPI) {
 							container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
 						}
 
-						const taskUsage = formatUsageStats(r.usage, r.model, r.level);
+						const taskUsage = formatUsageStats(r.usage, r.model, formatRoute(r));
 						if (taskUsage) container.addChild(new Text(theme.fg("dim", taskUsage), 0, 0));
 					}
 

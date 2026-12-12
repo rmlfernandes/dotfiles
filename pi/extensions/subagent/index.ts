@@ -43,6 +43,7 @@ import {
 	loadRoutingConfig,
 	wantsLocal,
 } from "./routing.ts";
+import { appendUsageLog, buildUsageLogEntry } from "./usage-log.ts";
 
 const MAX_PARALLEL_TASKS = 8;
 const MAX_CONCURRENCY = 4;
@@ -393,9 +394,16 @@ function resolveAgent(
 
 /**
  * Called once for every finished subagent result (single, parallel and chain).
- * Extension point for the usage log (task-3). No-op for now.
+ * Appends a line to the usage log (`subagent-usage.jsonl` in the agent dir) in the
+ * background; never throws or delays the result.
  */
-function onResultFinished(_result: SingleResult, _startedAt: number): void {}
+function onResultFinished(result: SingleResult, startedAt: number, cwd: string): void {
+	try {
+		void appendUsageLog(getAgentDir(), buildUsageLogEntry(result, startedAt, Date.now(), cwd));
+	} catch {
+		// The log must never break a tool call.
+	}
+}
 
 function createUnstartedResult(
 	agent: string,
@@ -554,7 +562,7 @@ async function runSingleAgent(
 		onUpdate,
 		makeDetails,
 	);
-	onResultFinished(result, startedAt);
+	onResultFinished(result, startedAt, resolvedAgent.cwd);
 	return result;
 }
 

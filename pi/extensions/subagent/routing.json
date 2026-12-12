@@ -1,0 +1,8 @@
+{
+	"levels": {
+		"light": { "model": "radius/deepseek-v4.1-flash", "thinking": "medium" },
+		"normal": { "model": "radius/gpt-6.1-terra", "thinking": "high" },
+		"strong": { "model": "radius/gpt-6.2-sol", "thinking": "max" }
+	},
+	"local": { "model": null, "baseUrl": "http://127.0.0.1:9931" }
+}

@@ -1,5 +1,6 @@
 {
   "packages": [
     "https://github.com/earendil-works/pi-claude-code"
-  ]
+  ],
+  "lastChangelogVersion": "1.9.0"
 }

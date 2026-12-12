@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import * as http from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, it } from "node:test";
-import { checkLocalHealth, memoizeHealthCheck } from "./local.ts";
+import { checkLocalHealth, memoizeHealthCheck, shouldRetryLocal } from "./local.ts";
 
 async function withServer(
 	handler: http.RequestListener,
@@ -58,6 +58,33 @@ describe("checkLocalHealth", () => {
 			},
 		);
 		assert.equal(await checkLocalHealth(freeUrl), false);
+	});
+});
+
+describe("shouldRetryLocal", () => {
+	const run = { status: "completed", output: "done", ranLocal: true, aborted: false };
+
+	it("retries a failed local run", () => {
+		assert.equal(shouldRetryLocal({ ...run, status: "failed", output: "" }), true);
+	});
+
+	it("retries a local run with empty output", () => {
+		assert.equal(shouldRetryLocal({ ...run, output: "" }), true);
+		assert.equal(shouldRetryLocal({ ...run, output: "  \n" }), true);
+	});
+
+	it("does not retry a successful local run", () => {
+		assert.equal(shouldRetryLocal(run), false);
+	});
+
+	it("does not retry when aborted", () => {
+		assert.equal(shouldRetryLocal({ ...run, status: "failed", aborted: true }), false);
+		assert.equal(shouldRetryLocal({ ...run, status: "aborted", output: "" }), false);
+	});
+
+	it("does not retry a non-local run", () => {
+		assert.equal(shouldRetryLocal({ ...run, status: "failed", ranLocal: false }), false);
+		assert.equal(shouldRetryLocal({ ...run, output: "", ranLocal: false }), false);
 	});
 });
 

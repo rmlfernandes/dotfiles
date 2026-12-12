@@ -31,6 +31,26 @@ export async function checkLocalHealth(
 	}
 }
 
+export interface LocalRunOutcome {
+	/** Status of the finished run (`completed`, `failed`, `aborted`, ...). */
+	status: string;
+	/** Final assistant text of the run. */
+	output: string;
+	/** True when the run used the local model and has a cloud fallback. */
+	ranLocal: boolean;
+	/** True when the tool call was aborted (user cancel). */
+	aborted: boolean;
+}
+
+/**
+ * True when a run should be retried once on the cloud light model: it ran local,
+ * was not aborted, and failed or completed with empty output.
+ */
+export function shouldRetryLocal(run: LocalRunOutcome): boolean {
+	if (!run.ranLocal || run.aborted) return false;
+	return run.status === "failed" || (run.status === "completed" && !run.output.trim());
+}
+
 /** Memoize a health check so one tool call (e.g. parallel tasks) checks the server once. */
 export function memoizeHealthCheck(check: () => Promise<boolean>): () => Promise<boolean> {
 	let pending: Promise<boolean> | undefined;

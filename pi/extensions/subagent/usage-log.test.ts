@@ -81,6 +81,32 @@ describe("buildUsageLogEntry", () => {
 		assert.equal(withoutLevel.level, null);
 	});
 
+	it("builds a failed entry for a result that never started", () => {
+		const unstarted: UsageLogResult = {
+			agent: "scout",
+			status: "failed",
+			level: "light",
+			readOnly: true,
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
+		};
+		const entry = buildUsageLogEntry(unstarted, STARTED, STARTED, "/work");
+		assert.equal(entry.status, "failed");
+		assert.equal(entry.model, null);
+		assert.equal(entry.level, "light");
+		assert.equal(entry.readOnly, true);
+		assert.equal(entry.fellBack, false);
+		assert.deepEqual(
+			[entry.input, entry.output, entry.cacheRead, entry.cacheWrite, entry.cost, entry.turns, entry.durationMs],
+			[0, 0, 0, 0, 0, 0, 0],
+		);
+	});
+
+	it("maps statuses other than completed and aborted to failed", () => {
+		for (const status of ["failed", "running", "pending", "weird"]) {
+			assert.equal(buildUsageLogEntry(result({ status }), STARTED, FINISHED, "/work").status, "failed");
+		}
+	});
+
 	it("never includes the task text", () => {
 		const entry = buildUsageLogEntry(result(), STARTED, FINISHED, "/work");
 		assert.equal("task" in entry, false);

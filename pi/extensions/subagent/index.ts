@@ -34,7 +34,7 @@ import {
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
-import { checkLocalHealth, memoizeHealthCheck } from "./local.ts";
+import { checkLocalHealth, memoizeHealthCheck, shouldRetryLocal } from "./local.ts";
 import {
 	type ConfigLoadResult,
 	decideRouting,
@@ -182,7 +182,7 @@ interface SingleResult {
 	stderr: string;
 	usage: UsageStats;
 	model?: string;
-	/** Level that chose the model (unset when the call's `model` or the session model was used). */
+	/** Level requested by the call (set even when routing failed). */
 	level?: Level;
 	readOnly?: boolean;
 	/** True when the result ran on the local model (and did not fall back). */
@@ -192,7 +192,7 @@ interface SingleResult {
 	 * server was unhealthy, or the local run failed and was retried.
 	 */
 	fellBack?: boolean;
-	/** Why the local run failed, when it was retried on the fallback model. */
+	/** Why local was not used: the local run failed and was retried, or the server was unhealthy. */
 	localError?: string;
 	stopReason?: string;
 	errorMessage?: string;
@@ -562,8 +562,36 @@ async function runSingleAgent(
 		onUpdate,
 		makeDetails,
 	);
+	// Unstarted results (pre-start abort, unknown agent) carry no routing; log what was requested.
+	result.level ??= resolvedAgent.routing.level;
+	result.readOnly ??= resolvedAgent.routing.readOnly === true;
 	onResultFinished(result, startedAt, resolvedAgent.cwd);
 	return result;
+}
+
+/**
+ * Run the routing decision for every resolved step or task before any starts, so a
+ * bad `level` or `readOnly` fails the whole call up front. Returns the first error.
+ * Unknown agents are skipped (they fail when their step runs). The health check is
+ * not needed here: an unhealthy local server only changes the model, never fails.
+ */
+function preflightRouting(
+	dispatchDefaults: DispatchDefaults,
+	resolved: ResolvedAgent[],
+	label: (index: number) => string,
+): string | undefined {
+	for (let i = 0; i < resolved.length; i++) {
+		const agent = resolved[i].agent;
+		if (!agent) continue;
+		const routing = decideRouting({
+			call: resolved[i].routing,
+			agent: { model: agent.model, tools: agent.tools },
+			session: { model: dispatchDefaults.model, thinking: dispatchDefaults.thinkingLevel },
+			config: dispatchDefaults.routingConfig,
+		});
+		if (!routing.ok) return `${label(i)} (${agent.name}): ${routing.error}`;
+	}
+	return undefined;
 }
 
 async function runSingleAgentUnlogged(
@@ -632,6 +660,7 @@ async function runSingleAgentUnlogged(
 		readOnly: routing.readOnly,
 		local: routing.local === true,
 		fellBack: routing.fellBack,
+		localError: routing.fellBack ? "local server unhealthy" : undefined,
 		step,
 	};
 
@@ -679,10 +708,13 @@ async function runSingleAgentUnlogged(
 
 		// A failed local run is retried once on the cloud light model with the same tools and
 		// thinking. Aborted runs (user cancel) are not retried. "No output" counts as failed here.
-		const localFailed =
-			currentResult.status === "failed" ||
-			(currentResult.status === "completed" && !getFinalOutput(currentResult.messages).trim());
-		if (routing.local && routing.fallback && localFailed && !signal?.aborted) {
+		const retry = shouldRetryLocal({
+			status: currentResult.status,
+			output: getFinalOutput(currentResult.messages),
+			ranLocal: routing.local === true && routing.fallback !== undefined,
+			aborted: signal?.aborted === true,
+		});
+		if (retry && routing.fallback) {
 			const localError = getFailureSummary(currentResult);
 			resetForRetry(currentResult);
 			currentResult.model = routing.fallback.model;
@@ -766,7 +798,7 @@ const ModelParam = Type.Optional(
 const LevelParam = Type.Optional(
 	StringEnum(LEVELS, {
 		description:
-			"What the task needs; picks the model and thinking level. light: mechanical work with no decisions (lookups, summaries, renames, copying an existing pattern). normal: most work. strong: tricky, cross-cutting or unclear work. When in doubt, pick a level up. Unset: the current session's model.",
+			"What the task needs; picks the model and thinking level. light: mechanical work with no decisions (lookups, summaries, renames, copying an existing pattern). normal: most work. strong: tricky, cross-cutting or unclear work. When in doubt, pick a level up. Unset: the agent's model, else the current session's.",
 	}),
 );
 
@@ -933,6 +965,13 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			if (params.chain && params.chain.length > 0) {
+				const routingError = preflightRouting(dispatchDefaults, resolvedChain, (i) => `Step ${i + 1}`);
+				if (routingError) {
+					return {
+						content: [{ type: "text", text: `Chain not started: ${routingError}` }],
+						details: makeDetails("chain", true)([]),
+					};
+				}
 				const results: SingleResult[] = [];
 				let previousOutput = "";
 
@@ -1004,6 +1043,14 @@ export default function (pi: ExtensionAPI) {
 						],
 						details: makeDetails("parallel", true)([]),
 					};
+
+				const routingError = preflightRouting(dispatchDefaults, resolvedTasks, (i) => `Task ${i + 1}`);
+				if (routingError) {
+					return {
+						content: [{ type: "text", text: `Parallel not started: ${routingError}` }],
+						details: makeDetails("parallel", true)([]),
+					};
+				}
 
 				// Track all results for streaming updates
 				const allResults: SingleResult[] = new Array(params.tasks.length);
@@ -1220,7 +1267,7 @@ export default function (pi: ExtensionAPI) {
 						container.addChild(new Text(theme.fg("error", `Signal: ${r.terminationSignal}`), 0, 0));
 					if (r.stderr.trim()) container.addChild(new Text(theme.fg("error", `stderr: ${r.stderr.trim()}`), 0, 0));
 					if (r.localError)
-						container.addChild(new Text(theme.fg("warning", `Local run failed: ${r.localError}`), 0, 0));
+						container.addChild(new Text(theme.fg("warning", `Local model not used: ${r.localError}`), 0, 0));
 					container.addChild(new Spacer(1));
 					container.addChild(new Text(theme.fg("muted", "─── Task ───"), 0, 0));
 					container.addChild(new Text(theme.fg("dim", r.task), 0, 0));

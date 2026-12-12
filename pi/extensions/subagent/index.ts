@@ -41,6 +41,7 @@ import {
 	LEVELS,
 	type Level,
 	loadRoutingConfig,
+	type RoutingInput,
 	wantsLocal,
 } from "./routing.ts";
 import { appendUsageLog, buildUsageLogEntry } from "./usage-log.ts";
@@ -569,26 +570,43 @@ async function runSingleAgent(
 	return result;
 }
 
+function unknownAgentError(agentName: string, available: AgentConfig[]): string {
+	const names = available.map((candidate) => `"${candidate.name}"`).join(", ") || "none";
+	return `Unknown agent: "${agentName}". Available agents: ${names}.`;
+}
+
+/** Build the `decideRouting` input; shared by the pre-check and the real run so they can't drift. */
+function routingInput(
+	dispatchDefaults: DispatchDefaults,
+	resolvedAgent: ResolvedAgent,
+	agent: AgentConfig,
+	localHealthy?: boolean,
+): RoutingInput {
+	return {
+		call: resolvedAgent.routing,
+		agent: { model: agent.model, tools: agent.tools },
+		session: { model: dispatchDefaults.model, thinking: dispatchDefaults.thinkingLevel },
+		config: dispatchDefaults.routingConfig,
+		localHealthy,
+	};
+}
+
 /**
- * Run the routing decision for every resolved step or task before any starts, so a
- * bad `level` or `readOnly` fails the whole call up front. Returns the first error.
- * Unknown agents are skipped (they fail when their step runs). The health check is
- * not needed here: an unhealthy local server only changes the model, never fails.
+ * Check every resolved step or task before any starts, so an unknown agent or a bad
+ * `level` or `readOnly` fails the whole call up front. Returns the first error.
+ * `names` are the requested agent names, in the same order as `resolved`. The health
+ * check is not needed here: an unhealthy local server only changes the model, never fails.
  */
 function preflightRouting(
 	dispatchDefaults: DispatchDefaults,
 	resolved: ResolvedAgent[],
+	names: string[],
 	label: (index: number) => string,
 ): string | undefined {
 	for (let i = 0; i < resolved.length; i++) {
 		const agent = resolved[i].agent;
-		if (!agent) continue;
-		const routing = decideRouting({
-			call: resolved[i].routing,
-			agent: { model: agent.model, tools: agent.tools },
-			session: { model: dispatchDefaults.model, thinking: dispatchDefaults.thinkingLevel },
-			config: dispatchDefaults.routingConfig,
-		});
+		if (!agent) return `${label(i)}: ${unknownAgentError(names[i], resolved[i].available)}`;
+		const routing = decideRouting(routingInput(dispatchDefaults, resolved[i], agent));
 		if (!routing.ok) return `${label(i)} (${agent.name}): ${routing.error}`;
 	}
 	return undefined;
@@ -611,13 +629,12 @@ async function runSingleAgentUnlogged(
 	const effectiveCwd = resolvedAgent.cwd;
 	const agent = resolvedAgent.agent;
 	if (!agent) {
-		const available = resolvedAgent.available.map((candidate) => `"${candidate.name}"`).join(", ") || "none";
 		return createUnstartedResult(
 			agentName,
 			task,
 			step,
 			"failed",
-			`Unknown agent: "${agentName}". Available agents: ${available}.`,
+			unknownAgentError(agentName, resolvedAgent.available),
 		);
 	}
 
@@ -627,13 +644,7 @@ async function runSingleAgentUnlogged(
 		!resolvedAgent.routing.model && routingConfig.ok && wantsLocal(resolvedAgent.routing, routingConfig.config)
 			? await dispatchDefaults.checkLocal()
 			: undefined;
-	const routing = decideRouting({
-		call: resolvedAgent.routing,
-		agent: { model: agent.model, tools: agent.tools },
-		session: { model: dispatchDefaults.model, thinking: dispatchDefaults.thinkingLevel },
-		config: routingConfig,
-		localHealthy,
-	});
+	const routing = decideRouting(routingInput(dispatchDefaults, resolvedAgent, agent, localHealthy));
 	if (!routing.ok) {
 		const failed = createUnstartedResult(agentName, task, step, "failed", routing.error);
 		failed.agentSource = agent.source;
@@ -965,7 +976,12 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			if (params.chain && params.chain.length > 0) {
-				const routingError = preflightRouting(dispatchDefaults, resolvedChain, (i) => `Step ${i + 1}`);
+				const routingError = preflightRouting(
+					dispatchDefaults,
+					resolvedChain,
+					params.chain.map((step) => step.agent),
+					(i) => `Step ${i + 1}`,
+				);
 				if (routingError) {
 					return {
 						content: [{ type: "text", text: `Chain not started: ${routingError}` }],
@@ -1044,7 +1060,12 @@ export default function (pi: ExtensionAPI) {
 						details: makeDetails("parallel", true)([]),
 					};
 
-				const routingError = preflightRouting(dispatchDefaults, resolvedTasks, (i) => `Task ${i + 1}`);
+				const routingError = preflightRouting(
+					dispatchDefaults,
+					resolvedTasks,
+					params.tasks.map((task) => task.agent),
+					(i) => `Task ${i + 1}`,
+				);
 				if (routingError) {
 					return {
 						content: [{ type: "text", text: `Parallel not started: ${routingError}` }],

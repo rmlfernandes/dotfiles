@@ -23,7 +23,8 @@ Subagent calls with `level: light` and `readOnly: true` can run on a local
    `"local": { "model": "llama.cpp/<id>", "baseUrl": "http://127.0.0.1:9931" }`.
 
 Fallback is automatic. Once per subagent tool call (shared by its parallel
-tasks and chain steps), the extension checks `<baseUrl>/health` (1 s timeout). If the server is down, the call runs on `levels.light.model`.
+tasks and chain steps), the extension checks `<baseUrl>/health` (1 s timeout).
+If the server is down, the call runs on `levels.light.model`.
 If the local run fails (error, non-zero exit or no output), the same task runs
 once more on `levels.light.model` with the same tools and thinking. A cancelled
 run is not retried. The result line then shows `light, local → fallback`, and a

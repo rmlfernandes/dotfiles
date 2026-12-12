@@ -4,7 +4,7 @@
  * Turns what a call asks for (`model`, `level`, `readOnly`) into the model,
  * thinking level and tool set a subagent runs with, using `routing.json`.
  *
- * Pure decision logic: imports only `node:` builtins so `node --test` can run it.
+ * Pure decision logic, kept apart from the Pi wiring in index.ts.
  */
 
 import * as fs from "node:fs";

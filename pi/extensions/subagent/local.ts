@@ -3,8 +3,6 @@
  *
  * The health check only tests that the server answers; it does not load a model.
  * Model loading happens during the run itself, which has no short timeout.
- *
- * Imports nothing outside `node:` builtins and globals so `node --test` can run it.
  */
 
 /** About one second: the server either answers quickly or is treated as down. */

@@ -3,8 +3,6 @@
  *
  * One JSON line per finished call in `subagent-usage.jsonl` (in Pi's agent dir),
  * so per level you can see which models ran, what they cost and how often they failed.
- *
- * Imports only `node:` builtins so `node --test` can run it.
  */
 
 import * as fs from "node:fs";
@@ -85,7 +83,7 @@ export function buildUsageLogEntry(
 /**
  * Appends the entry as one JSON line to `<agentDir>/subagent-usage.jsonl`.
  * Never throws and never blocks the caller: the write runs in the background and errors are swallowed.
- * The returned promise (always resolved) is only for tests.
+ * The returned promise always resolves.
  */
 export function appendUsageLog(agentDir: string, entry: UsageLogEntry): Promise<void> {
 	try {

@@ -34,6 +34,7 @@ import {
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
+import { type ConfigLoadResult, decideRouting, LEVELS, type Level, loadRoutingConfig } from "./routing.ts";
 
 const MAX_PARALLEL_TASKS = 8;
 const MAX_CONCURRENCY = 4;
@@ -59,6 +60,7 @@ function formatUsageStats(
 		turns?: number;
 	},
 	model?: string,
+	level?: string,
 ): string {
 	const parts: string[] = [];
 	if (usage.turns) parts.push(`${usage.turns} turn${usage.turns > 1 ? "s" : ""}`);
@@ -70,7 +72,8 @@ function formatUsageStats(
 	if (usage.contextTokens && usage.contextTokens > 0) {
 		parts.push(`ctx:${formatTokens(usage.contextTokens)}`);
 	}
-	if (model) parts.push(model);
+	if (model) parts.push(level ? `${model} (${level})` : model);
+	else if (level) parts.push(`(${level})`);
 	return parts.join(" ");
 }
 
@@ -161,6 +164,11 @@ interface SingleResult {
 	stderr: string;
 	usage: UsageStats;
 	model?: string;
+	/** Level that chose the model (unset when the call's `model` or the session model was used). */
+	level?: Level;
+	readOnly?: boolean;
+	/** True when the run was retried on a fallback model. Always false for now. */
+	fellBack?: boolean;
 	stopReason?: string;
 	errorMessage?: string;
 	terminationSignal?: NodeJS.Signals;
@@ -314,28 +322,38 @@ type OnUpdateCallback = (partial: AgentToolResult<SubagentDetails>) => void;
 interface DispatchDefaults {
 	model?: string;
 	thinkingLevel?: ThinkingLevel;
+	/** `routing.json`, read once per tool call. */
+	routingConfig: ConfigLoadResult;
+}
+
+/** What a call asks for; turned into model, thinking and tools by `routing.ts`. */
+interface CallRouting {
+	model?: string;
+	level?: Level;
+	readOnly?: boolean;
 }
 
 interface ProcessOutcome {
 	code: number | null;
 	signal: NodeJS.Signals | null;
 	spawnError?: Error;
+	wasAborted?: boolean;
 }
 
 interface ResolvedAgent {
 	agent?: AgentConfig;
 	available: AgentConfig[];
 	cwd: string;
-	/** Per-call model override; wins over the agent file's `model:`. */
-	model?: string;
+	/** Per-call routing: `model` > `level` > agent file's `model:` > session model. */
+	routing: CallRouting;
 }
 
 function resolveAgent(
 	defaultCwd: string,
 	scope: AgentScope,
 	name: string,
-	cwd?: string,
-	model?: string,
+	cwd: string | undefined,
+	routing: CallRouting,
 ): ResolvedAgent {
 	const effectiveCwd = path.resolve(defaultCwd, cwd ?? ".");
 	const discovery = discoverAgents(effectiveCwd, scope);
@@ -343,9 +361,15 @@ function resolveAgent(
 		agent: discovery.agents.find((candidate) => candidate.name === name),
 		available: discovery.agents,
 		cwd: effectiveCwd,
-		model: model?.trim() || undefined,
+		routing: { ...routing, model: routing.model?.trim() || undefined },
 	};
 }
+
+/**
+ * Called once for every finished subagent result (single, parallel and chain).
+ * Extension point for the usage log (task-3). No-op for now.
+ */
+function onResultFinished(_result: SingleResult, _startedAt: number): void {}
 
 function createUnstartedResult(
 	agent: string,
@@ -368,7 +392,147 @@ function createUnstartedResult(
 	};
 }
 
+/**
+ * Spawn one `pi` subagent process and stream its messages into `currentResult`.
+ * Kept separate so a run can be repeated with another model (local fallback, task-2).
+ */
+function spawnPiProcess(
+	args: string[],
+	cwd: string,
+	signal: AbortSignal | undefined,
+	currentResult: SingleResult,
+	emitUpdate: () => void,
+): Promise<ProcessOutcome> {
+	let wasAborted = false;
+	return new Promise<ProcessOutcome>((resolve) => {
+		const invocation = getPiInvocation(args);
+		let settled = false;
+		let exited = false;
+		let closed = false;
+		let killTimer: ReturnType<typeof setTimeout> | undefined;
+		let buffer = "";
+
+		const processLine = (line: string) => {
+			if (!line.trim()) return;
+			let event: JsonAgentSessionEvent;
+			try {
+				event = JSON.parse(line) as JsonAgentSessionEvent;
+			} catch {
+				return;
+			}
+			if (event.type !== "message_end") return;
+			const eventMessage = event.message;
+			if (
+				eventMessage.role !== "user" &&
+				eventMessage.role !== "assistant" &&
+				eventMessage.role !== "toolResult"
+			) {
+				return;
+			}
+			const message = eventMessage as Message;
+			currentResult.messages.push(message);
+			if (message.role === "assistant") {
+				currentResult.usage.turns++;
+				currentResult.usage.input += message.usage.input;
+				currentResult.usage.output += message.usage.output;
+				currentResult.usage.cacheRead += message.usage.cacheRead;
+				currentResult.usage.cacheWrite += message.usage.cacheWrite;
+				currentResult.usage.cost += message.usage.cost.total;
+				currentResult.usage.contextTokens = message.usage.totalTokens;
+				if (!currentResult.model) currentResult.model = message.model;
+				currentResult.stopReason = message.stopReason;
+				currentResult.errorMessage = message.errorMessage;
+			}
+			emitUpdate();
+		};
+
+		let proc: ReturnType<typeof spawn>;
+		const finish = (result: ProcessOutcome) => {
+			if (settled) return;
+			settled = true;
+			closed = true;
+			if (killTimer) clearTimeout(killTimer);
+			if (signal) signal.removeEventListener("abort", abortProcess);
+			resolve({ ...result, wasAborted });
+		};
+		const abortProcess = () => {
+			if (closed || exited || proc.exitCode !== null || proc.signalCode !== null) return;
+			if (!proc.kill("SIGTERM")) return;
+			wasAborted = true;
+			killTimer = setTimeout(() => {
+				if (!closed && !exited) proc.kill("SIGKILL");
+			}, 5000);
+		};
+
+		try {
+			proc = spawn(invocation.command, invocation.args, {
+				cwd,
+				shell: false,
+				stdio: ["ignore", "pipe", "pipe"],
+			});
+		} catch (error) {
+			finish({
+				code: null,
+				signal: null,
+				spawnError: error instanceof Error ? error : new Error(String(error)),
+			});
+			return;
+		}
+
+		proc.stdout?.on("data", (data) => {
+			// Split only the new text, so a long line arriving in many chunks is not rescanned per chunk.
+			const lines = data.toString().split("\n");
+			lines[0] = buffer + lines[0];
+			buffer = lines.pop() || "";
+			for (const line of lines) processLine(line);
+		});
+		proc.stderr?.on("data", (data) => {
+			currentResult.stderr += data.toString();
+		});
+		proc.on("exit", () => {
+			exited = true;
+		});
+		proc.on("close", (code, terminationSignal) => {
+			if (buffer.trim()) processLine(buffer);
+			finish({ code, signal: terminationSignal });
+		});
+		proc.on("error", (error) => {
+			finish({ code: null, signal: null, spawnError: error });
+		});
+
+		if (signal) {
+			if (signal.aborted) abortProcess();
+			else signal.addEventListener("abort", abortProcess, { once: true });
+		}
+	});
+}
+
 async function runSingleAgent(
+	dispatchDefaults: DispatchDefaults,
+	resolvedAgent: ResolvedAgent,
+	agentName: string,
+	task: string,
+	step: number | undefined,
+	signal: AbortSignal | undefined,
+	onUpdate: OnUpdateCallback | undefined,
+	makeDetails: (results: SingleResult[]) => SubagentDetails,
+): Promise<SingleResult> {
+	const startedAt = Date.now();
+	const result = await runSingleAgentUnlogged(
+		dispatchDefaults,
+		resolvedAgent,
+		agentName,
+		task,
+		step,
+		signal,
+		onUpdate,
+		makeDetails,
+	);
+	onResultFinished(result, startedAt);
+	return result;
+}
+
+async function runSingleAgentUnlogged(
 	dispatchDefaults: DispatchDefaults,
 	resolvedAgent: ResolvedAgent,
 	agentName: string,
@@ -395,15 +559,21 @@ async function runSingleAgent(
 		);
 	}
 
-	const args: string[] = ["--mode", "json", "-p", "--no-session"];
-	const explicitModel = resolvedAgent.model ?? agent.model;
-	const inheritsDispatchConfig = !explicitModel;
-	const model = explicitModel ?? dispatchDefaults.model;
-	if (model) args.push("--model", model);
-	if (inheritsDispatchConfig && dispatchDefaults.thinkingLevel) {
-		args.push("--thinking", dispatchDefaults.thinkingLevel);
+	const routing = decideRouting({
+		call: resolvedAgent.routing,
+		agent: { model: agent.model, tools: agent.tools },
+		session: { model: dispatchDefaults.model, thinking: dispatchDefaults.thinkingLevel },
+		config: dispatchDefaults.routingConfig,
+	});
+	if (!routing.ok) {
+		const failed = createUnstartedResult(agentName, task, step, "failed", routing.error);
+		failed.agentSource = agent.source;
+		failed.level = resolvedAgent.routing.level;
+		failed.readOnly = resolvedAgent.routing.readOnly === true;
+		failed.fellBack = false;
+		return failed;
 	}
-	if (agent.tools && agent.tools.length > 0) args.push("--tools", agent.tools.join(","));
+	const model = routing.model;
 
 	let tmpPromptDir: string | null = null;
 	let tmpPromptPath: string | null = null;
@@ -417,6 +587,9 @@ async function runSingleAgent(
 		stderr: "",
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
 		model,
+		level: routing.level,
+		readOnly: routing.readOnly,
+		fellBack: false,
 		step,
 	};
 
@@ -427,12 +600,23 @@ async function runSingleAgent(
 		});
 	};
 
+	const systemPromptArgs: string[] = [];
+	/** Build the args for one run. Called again with another model for a fallback run (task-2). */
+	const buildArgs = (runModel: string | undefined, thinking: ThinkingLevel | undefined): string[] => {
+		const args: string[] = ["--mode", "json", "-p", "--no-session"];
+		if (runModel) args.push("--model", runModel);
+		if (thinking) args.push("--thinking", thinking);
+		if (routing.tools && routing.tools.length > 0) args.push("--tools", routing.tools.join(","));
+		args.push(...systemPromptArgs, `Task: ${task}`);
+		return args;
+	};
+
 	try {
 		if (agent.systemPrompt.trim()) {
 			const tmp = await writePromptToTempFile(agent.name, agent.systemPrompt);
 			tmpPromptDir = tmp.dir;
 			tmpPromptPath = tmp.filePath;
-			args.push("--append-system-prompt", tmpPromptPath);
+			systemPromptArgs.push("--append-system-prompt", tmpPromptPath);
 		}
 
 		if (signal?.aborted) {
@@ -441,115 +625,18 @@ async function runSingleAgent(
 			return currentResult;
 		}
 
-		args.push(`Task: ${task}`);
 		emitUpdate();
-		let wasAborted = false;
-		const outcome = await new Promise<ProcessOutcome>((resolve) => {
-			const invocation = getPiInvocation(args);
-			let settled = false;
-			let exited = false;
-			let closed = false;
-			let killTimer: ReturnType<typeof setTimeout> | undefined;
-			let buffer = "";
-
-			const processLine = (line: string) => {
-				if (!line.trim()) return;
-				let event: JsonAgentSessionEvent;
-				try {
-					event = JSON.parse(line) as JsonAgentSessionEvent;
-				} catch {
-					return;
-				}
-				if (event.type !== "message_end") return;
-				const eventMessage = event.message;
-				if (
-					eventMessage.role !== "user" &&
-					eventMessage.role !== "assistant" &&
-					eventMessage.role !== "toolResult"
-				) {
-					return;
-				}
-				const message = eventMessage as Message;
-				currentResult.messages.push(message);
-				if (message.role === "assistant") {
-					currentResult.usage.turns++;
-					currentResult.usage.input += message.usage.input;
-					currentResult.usage.output += message.usage.output;
-					currentResult.usage.cacheRead += message.usage.cacheRead;
-					currentResult.usage.cacheWrite += message.usage.cacheWrite;
-					currentResult.usage.cost += message.usage.cost.total;
-					currentResult.usage.contextTokens = message.usage.totalTokens;
-					if (!currentResult.model) currentResult.model = message.model;
-					currentResult.stopReason = message.stopReason;
-					currentResult.errorMessage = message.errorMessage;
-				}
-				emitUpdate();
-			};
-
-			let proc: ReturnType<typeof spawn>;
-			const finish = (result: ProcessOutcome) => {
-				if (settled) return;
-				settled = true;
-				closed = true;
-				if (killTimer) clearTimeout(killTimer);
-				if (signal) signal.removeEventListener("abort", abortProcess);
-				resolve(result);
-			};
-			const abortProcess = () => {
-				if (closed || exited || proc.exitCode !== null || proc.signalCode !== null) return;
-				if (!proc.kill("SIGTERM")) return;
-				wasAborted = true;
-				killTimer = setTimeout(() => {
-					if (!closed && !exited) proc.kill("SIGKILL");
-				}, 5000);
-			};
-
-			try {
-				proc = spawn(invocation.command, invocation.args, {
-					cwd: effectiveCwd,
-					shell: false,
-					stdio: ["ignore", "pipe", "pipe"],
-				});
-			} catch (error) {
-				finish({
-					code: null,
-					signal: null,
-					spawnError: error instanceof Error ? error : new Error(String(error)),
-				});
-				return;
-			}
-
-			proc.stdout?.on("data", (data) => {
-				// Split only the new text, so a long line arriving in many chunks is not rescanned per chunk.
-				const lines = data.toString().split("\n");
-				lines[0] = buffer + lines[0];
-				buffer = lines.pop() || "";
-				for (const line of lines) processLine(line);
-			});
-			proc.stderr?.on("data", (data) => {
-				currentResult.stderr += data.toString();
-			});
-			proc.on("exit", () => {
-				exited = true;
-			});
-			proc.on("close", (code, terminationSignal) => {
-				if (buffer.trim()) processLine(buffer);
-				finish({ code, signal: terminationSignal });
-			});
-			proc.on("error", (error) => {
-				finish({ code: null, signal: null, spawnError: error });
-			});
-
-			if (signal) {
-				if (signal.aborted) abortProcess();
-				else signal.addEventListener("abort", abortProcess, { once: true });
-			}
-		});
-
+		const outcome = await spawnPiProcess(
+			buildArgs(model, routing.thinking),
+			effectiveCwd,
+			signal,
+			currentResult,
+			emitUpdate,
+		);
 		currentResult.exitCode = outcome.code;
 		currentResult.terminationSignal = outcome.signal ?? undefined;
 
-		if (wasAborted) {
+		if (outcome.wasAborted) {
 			currentResult.status = "aborted";
 			currentResult.errorMessage ||= "Subagent was aborted";
 		} else if (outcome.spawnError) {
@@ -590,7 +677,21 @@ async function runSingleAgent(
 const ModelParam = Type.Optional(
 	Type.String({
 		description:
-			"Model for this call (e.g. haiku, sonnet, opus, or provider/id). Overrides the agent's model. Default: the agent's model, else the current session's.",
+			"Model for this call (e.g. haiku, sonnet, opus, or provider/id). Overrides `level` and the agent's model. Usually leave unset and use `level`.",
+	}),
+);
+
+const LevelParam = Type.Optional(
+	StringEnum(LEVELS, {
+		description:
+			"What the task needs; picks the model and thinking level. light: mechanical work with no decisions (lookups, summaries, renames, copying an existing pattern). normal: most work. strong: tricky, cross-cutting or unclear work. When in doubt, pick a level up. Unset: the current session's model.",
+	}),
+);
+
+const ReadOnlyParam = Type.Optional(
+	Type.Boolean({
+		description:
+			"Set true when the task only reads (no file changes, no commands): the subagent gets only read, grep, find, ls.",
 	}),
 );
 
@@ -599,6 +700,8 @@ const TaskItem = Type.Object({
 	task: Type.String({ description: "Task to delegate to the agent" }),
 	cwd: Type.Optional(Type.String({ description: "Working directory for the agent process" })),
 	model: ModelParam,
+	level: LevelParam,
+	readOnly: ReadOnlyParam,
 });
 
 const ChainItem = Type.Object({
@@ -606,6 +709,8 @@ const ChainItem = Type.Object({
 	task: Type.String({ description: "Task with optional {previous} placeholder for prior output" }),
 	cwd: Type.Optional(Type.String({ description: "Working directory for the agent process" })),
 	model: ModelParam,
+	level: LevelParam,
+	readOnly: ReadOnlyParam,
 });
 
 const AgentScopeSchema = StringEnum(["user", "project", "both"] as const, {
@@ -624,6 +729,8 @@ const SubagentParams = Type.Object({
 	),
 	cwd: Type.Optional(Type.String({ description: "Working directory for the agent process (single mode)" })),
 	model: ModelParam,
+	level: LevelParam,
+	readOnly: ReadOnlyParam,
 });
 
 export default function (pi: ExtensionAPI) {
@@ -650,6 +757,7 @@ export default function (pi: ExtensionAPI) {
 			const dispatchDefaults: DispatchDefaults = {
 				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
 				thinkingLevel: ctx.thinkingLevel,
+				routingConfig: loadRoutingConfig(),
 			};
 			const discovery = discoverAgents(ctx.cwd, agentScope);
 			const agents = discovery.agents;
@@ -682,13 +790,25 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			const resolvedChain = (params.chain ?? []).map((step) =>
-				resolveAgent(ctx.cwd, agentScope, step.agent, step.cwd, step.model),
+				resolveAgent(ctx.cwd, agentScope, step.agent, step.cwd, {
+					model: step.model,
+					level: step.level,
+					readOnly: step.readOnly,
+				}),
 			);
 			const resolvedTasks = (params.tasks ?? []).map((task) =>
-				resolveAgent(ctx.cwd, agentScope, task.agent, task.cwd, task.model),
+				resolveAgent(ctx.cwd, agentScope, task.agent, task.cwd, {
+					model: task.model,
+					level: task.level,
+					readOnly: task.readOnly,
+				}),
 			);
 			const resolvedSingle = params.agent
-				? resolveAgent(ctx.cwd, agentScope, params.agent, params.cwd, params.model)
+				? resolveAgent(ctx.cwd, agentScope, params.agent, params.cwd, {
+						model: params.model,
+						level: params.level,
+						readOnly: params.readOnly,
+					})
 				: undefined;
 
 			if ((agentScope === "project" || agentScope === "both") && confirmProjectAgents && ctx.hasUI) {
@@ -1036,7 +1156,7 @@ export default function (pi: ExtensionAPI) {
 							container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
 						}
 					}
-					const usageStr = formatUsageStats(r.usage, r.model);
+					const usageStr = formatUsageStats(r.usage, r.model, r.level);
 					if (usageStr) {
 						container.addChild(new Spacer(1));
 						container.addChild(new Text(theme.fg("dim", usageStr), 0, 0));
@@ -1053,7 +1173,7 @@ export default function (pi: ExtensionAPI) {
 					text += `\n${renderDisplayItems(displayItems, COLLAPSED_ITEM_COUNT)}`;
 					if (displayItems.length > COLLAPSED_ITEM_COUNT) text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
 				}
-				const usageStr = formatUsageStats(r.usage, r.model);
+				const usageStr = formatUsageStats(r.usage, r.model, r.level);
 				if (usageStr) text += `\n${theme.fg("dim", usageStr)}`;
 				return new Text(text, 0, 0);
 			}
@@ -1141,7 +1261,7 @@ export default function (pi: ExtensionAPI) {
 							container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
 						}
 
-						const stepUsage = formatUsageStats(r.usage, r.model);
+						const stepUsage = formatUsageStats(r.usage, r.model, r.level);
 						if (stepUsage) container.addChild(new Text(theme.fg("dim", stepUsage), 0, 0));
 					}
 
@@ -1236,7 +1356,7 @@ export default function (pi: ExtensionAPI) {
 							container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
 						}
 
-						const taskUsage = formatUsageStats(r.usage, r.model);
+						const taskUsage = formatUsageStats(r.usage, r.model, r.level);
 						if (taskUsage) container.addChild(new Text(theme.fg("dim", taskUsage), 0, 0));
 					}
 

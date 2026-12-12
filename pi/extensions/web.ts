@@ -1,5 +1,4 @@
-// Web tools: web_search (Brave Search API) and web_fetch (read a URL as text)
-// No dependencies; web_search needs BRAVE_API_KEY in the environment
+// Web tool: web_fetch (read a URL as text). No dependencies.
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -47,39 +46,6 @@ function htmlToText(html: string): string {
     .trim();
 }
 
-const webSearch = defineTool({
-  name: "web_search",
-  label: "Web search",
-  description:
-    "Search the web with Brave Search. Returns titles, URLs and snippets. Use web_fetch to read a result.",
-  parameters: Type.Object({
-    query: Type.String({ description: "Search query" }),
-    count: Type.Optional(Type.Number({ description: "Number of results (1-20, default 8)" })),
-  }),
-  async execute(_id, params, signal) {
-    const key = process.env.BRAVE_API_KEY;
-    if (!key) return text("web_search is not available: BRAVE_API_KEY is not set.");
-
-    const count = Math.min(Math.max(params.count ?? 8, 1), 20);
-    const url = `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(params.query)}&count=${count}`;
-    const res = await fetch(url, {
-      headers: { Accept: "application/json", "X-Subscription-Token": key },
-      signal: withTimeout(signal),
-    });
-    if (!res.ok) return text(`Brave Search error: HTTP ${res.status} ${await res.text()}`);
-
-    const data = (await res.json()) as { web?: { results?: { title: string; url: string; description?: string }[] } };
-    const results = data.web?.results ?? [];
-    if (results.length === 0) return text(`No results for: ${params.query}`);
-
-    return text(
-      results
-        .map((r, i) => `${i + 1}. ${htmlToText(r.title)}\n   ${r.url}\n   ${htmlToText(r.description ?? "")}`)
-        .join("\n\n"),
-    );
-  },
-});
-
 const webFetch = defineTool({
   name: "web_fetch",
   label: "Web fetch",
@@ -108,6 +74,5 @@ const webFetch = defineTool({
 });
 
 export default function (pi: ExtensionAPI) {
-  pi.registerTool(webSearch);
   pi.registerTool(webFetch);
 }

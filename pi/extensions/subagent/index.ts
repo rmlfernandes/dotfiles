@@ -16,6 +16,7 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { randomBytes } from "node:crypto";
 import type { AgentToolResult, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Message } from "@earendil-works/pi-ai";
 import { StringEnum } from "@earendil-works/pi-ai";
@@ -186,6 +187,8 @@ interface SingleResult {
 	/** Level requested by the call (set even when routing failed). */
 	level?: Level;
 	readOnly?: boolean;
+	/** Id of the saved session; pass it as `resume` to continue this agent with its context. */
+	sessionId?: string;
 	/** True when the result ran on the local model (and did not fall back). */
 	local?: boolean;
 	/**
@@ -359,6 +362,61 @@ interface CallRouting {
 	model?: string;
 	level?: Level;
 	readOnly?: boolean;
+	/** Id of an earlier subagent run to continue (see `SingleResult.sessionId`). */
+	resume?: string;
+}
+
+/** Saved next to a subagent's session so a resumed call can reuse its agent, level and cwd. */
+interface SessionMeta {
+	agent: string;
+	level?: Level;
+	readOnly?: boolean;
+	cwd: string;
+}
+
+const SESSION_ID_PATTERN = /^[a-f0-9]{8}$/;
+
+function subagentSessionDir(): string {
+	return path.join(getAgentDir(), "subagent-sessions");
+}
+
+function readSessionMeta(id: string): SessionMeta | undefined {
+	if (!SESSION_ID_PATTERN.test(id)) return undefined;
+	try {
+		return JSON.parse(fs.readFileSync(path.join(subagentSessionDir(), `${id}.meta.json`), "utf8")) as SessionMeta;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Delete subagent sessions older than a week, so resumable sessions don't pile up. Best effort. */
+function pruneOldSessions(): void {
+	try {
+		const dir = subagentSessionDir();
+		const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+		for (const name of fs.readdirSync(dir)) {
+			const file = path.join(dir, name);
+			if (fs.statSync(file).mtimeMs < cutoff) fs.unlinkSync(file);
+		}
+	} catch {
+		/* no sessions yet, or a file vanished */
+	}
+}
+
+function writeSessionMeta(id: string, meta: SessionMeta): void {
+	try {
+		fs.mkdirSync(subagentSessionDir(), { recursive: true });
+		fs.writeFileSync(path.join(subagentSessionDir(), `${id}.meta.json`), JSON.stringify(meta));
+	} catch {
+		/* a missing sidecar only means the call must repeat level and cwd on resume */
+	}
+}
+
+/** What the model sees after a result: how to continue the agent, and what the run cost. */
+function resultFooter(result: SingleResult): string {
+	if (!result.sessionId) return "";
+	const cost = result.usage.cost > 0 ? `, $${result.usage.cost.toFixed(result.usage.cost < 0.1 ? 3 : 2)}` : "";
+	return `\n\n[agent ${result.sessionId}: ${result.usage.turns} turns${cost}. To continue it with its context, call again with resume: "${result.sessionId}"]`;
 }
 
 interface ProcessOutcome {
@@ -372,6 +430,8 @@ interface ResolvedAgent {
 	agent?: AgentConfig;
 	available: AgentConfig[];
 	cwd: string;
+	/** True when the call set a cwd itself (a resumed call otherwise keeps the original one). */
+	cwdGiven?: boolean;
 	/** Per-call routing: `model` > `level` > agent file's `model:` > session model. */
 	routing: CallRouting;
 }
@@ -389,6 +449,7 @@ function resolveAgent(
 		agent: discovery.agents.find((candidate) => candidate.name === name),
 		available: discovery.agents,
 		cwd: effectiveCwd,
+		cwdGiven: cwd !== undefined,
 		routing: { ...routing, model: routing.model?.trim() || undefined },
 	};
 }
@@ -626,7 +687,6 @@ async function runSingleAgentUnlogged(
 		return createUnstartedResult(agentName, task, step, "aborted", "Subagent was aborted before starting");
 	}
 
-	const effectiveCwd = resolvedAgent.cwd;
 	const agent = resolvedAgent.agent;
 	if (!agent) {
 		return createUnstartedResult(
@@ -637,6 +697,37 @@ async function runSingleAgentUnlogged(
 			unknownAgentError(agentName, resolvedAgent.available),
 		);
 	}
+
+	// A resumed call continues an earlier run: same agent, and its level, tools and cwd unless the call says otherwise.
+	const resumeId = resolvedAgent.routing.resume;
+	if (resumeId) {
+		const meta = readSessionMeta(resumeId);
+		if (!meta) {
+			return createUnstartedResult(agentName, task, step, "failed", `Unknown agent id for resume: "${resumeId}".`);
+		}
+		if (meta.agent !== agentName) {
+			return createUnstartedResult(
+				agentName,
+				task,
+				step,
+				"failed",
+				`Agent id "${resumeId}" belongs to "${meta.agent}", not "${agentName}".`,
+			);
+		}
+		const call = resolvedAgent.routing;
+		const explicitLevel = call.model !== undefined || call.level !== undefined;
+		resolvedAgent = {
+			...resolvedAgent,
+			cwd: resolvedAgent.cwdGiven ? resolvedAgent.cwd : meta.cwd,
+			routing: {
+				...call,
+				level: explicitLevel ? call.level : meta.level,
+				readOnly: call.readOnly ?? meta.readOnly,
+			},
+		};
+	}
+	const effectiveCwd = resolvedAgent.cwd;
+	const sessionId = resumeId ?? randomBytes(4).toString("hex");
 
 	const routingConfig = dispatchDefaults.routingConfig;
 	// Only light + readOnly calls with `local.model` set pay for the health check.
@@ -669,6 +760,7 @@ async function runSingleAgentUnlogged(
 		model,
 		level: routing.level,
 		readOnly: routing.readOnly,
+		sessionId,
 		local: routing.local === true,
 		fellBack: routing.fellBack,
 		localError: routing.fellBack ? "local server unhealthy" : undefined,
@@ -685,7 +777,7 @@ async function runSingleAgentUnlogged(
 	const systemPromptArgs: string[] = [];
 	/** Build the args for one run. Called again with another model for a fallback run (task-2). */
 	const buildArgs = (runModel: string | undefined, thinking: ThinkingLevel | undefined): string[] => {
-		const args: string[] = ["--mode", "json", "-p", "--no-session"];
+		const args: string[] = ["--mode", "json", "-p", "--session-dir", subagentSessionDir(), "--session-id", sessionId];
 		if (runModel) args.push("--model", runModel);
 		if (thinking) args.push("--thinking", thinking);
 		if (routing.tools && routing.tools.length > 0) args.push("--tools", routing.tools.join(","));
@@ -707,6 +799,12 @@ async function runSingleAgentUnlogged(
 			return currentResult;
 		}
 
+		writeSessionMeta(sessionId, {
+			agent: agentName,
+			level: routing.level ?? resolvedAgent.routing.level,
+			readOnly: routing.readOnly,
+			cwd: effectiveCwd,
+		});
 		emitUpdate();
 		let outcome = await spawnPiProcess(
 			buildArgs(model, routing.thinking),
@@ -816,7 +914,14 @@ const LevelParam = Type.Optional(
 const ReadOnlyParam = Type.Optional(
 	Type.Boolean({
 		description:
-			"Set true when the task only reads (no file changes, no commands): the subagent gets only read, grep, find, ls.",
+			"Set true when the task only reads files (no shell): the subagent gets only read, grep, find, ls. Don't use it for agents that need the shell, e.g. a reviewer running `git diff`.",
+	}),
+);
+
+const ResumeParam = Type.Optional(
+	Type.String({
+		description:
+			"Id of an earlier subagent run (from its result) to continue with its context, e.g. to fix findings or re-review. Same agent only. Level, tools and cwd default to the original run's.",
 	}),
 );
 
@@ -827,6 +932,7 @@ const TaskItem = Type.Object({
 	model: ModelParam,
 	level: LevelParam,
 	readOnly: ReadOnlyParam,
+	resume: ResumeParam,
 });
 
 const ChainItem = Type.Object({
@@ -836,6 +942,7 @@ const ChainItem = Type.Object({
 	model: ModelParam,
 	level: LevelParam,
 	readOnly: ReadOnlyParam,
+	resume: ResumeParam,
 });
 
 const AgentScopeSchema = StringEnum(["user", "project", "both"] as const, {
@@ -856,6 +963,7 @@ const SubagentParams = Type.Object({
 	model: ModelParam,
 	level: LevelParam,
 	readOnly: ReadOnlyParam,
+	resume: ResumeParam,
 });
 
 export default function (pi: ExtensionAPI) {
@@ -878,6 +986,7 @@ export default function (pi: ExtensionAPI) {
 		parameters: SubagentParams,
 
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
+			pruneOldSessions();
 			const agentScope: AgentScope = params.agentScope ?? "user";
 			const dispatchDefaults: DispatchDefaults = {
 				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
@@ -923,6 +1032,7 @@ export default function (pi: ExtensionAPI) {
 					model: step.model,
 					level: step.level,
 					readOnly: step.readOnly,
+					resume: step.resume,
 				}),
 			);
 			const resolvedTasks = (params.tasks ?? []).map((task) =>
@@ -930,6 +1040,7 @@ export default function (pi: ExtensionAPI) {
 					model: task.model,
 					level: task.level,
 					readOnly: task.readOnly,
+					resume: task.resume,
 				}),
 			);
 			const resolvedSingle = params.agent
@@ -937,6 +1048,7 @@ export default function (pi: ExtensionAPI) {
 						model: params.model,
 						level: params.level,
 						readOnly: params.readOnly,
+						resume: params.resume,
 					})
 				: undefined;
 
@@ -1041,7 +1153,9 @@ export default function (pi: ExtensionAPI) {
 					content: [
 						{
 							type: "text",
-							text: truncateModelOutput(getFinalOutput(results[results.length - 1].messages) || "(no output)"),
+							text:
+								truncateModelOutput(getFinalOutput(results[results.length - 1].messages) || "(no output)") +
+								resultFooter(results[results.length - 1]),
 						},
 					],
 					details: makeDetails("chain")(results),
@@ -1136,7 +1250,7 @@ export default function (pi: ExtensionAPI) {
 						isFailedResult(r) && r.stopReason && r.stopReason !== "end"
 							? `${r.status} (${r.stopReason})`
 							: r.status;
-					return `### [${r.agent}] ${status}\n\n${output}`;
+					return `### [${r.agent}] ${status}\n\n${output}${resultFooter(r)}`;
 				});
 				return {
 					content: [
@@ -1177,7 +1291,7 @@ export default function (pi: ExtensionAPI) {
 					content: [
 						{
 							type: "text",
-							text: truncateModelOutput(getFinalOutput(result.messages) || "(no output)"),
+							text: truncateModelOutput(getFinalOutput(result.messages) || "(no output)") + resultFooter(result),
 						},
 					],
 					details: makeDetails("single")([result]),

@@ -15,6 +15,7 @@ vim.o.smartcase = true
 vim.o.undofile = true -- keep undo history after closing a file
 vim.o.scrolloff = 8 -- keep 8 lines visible above/below the cursor
 vim.o.signcolumn = "yes" -- always show the margin, so code doesn't shift when errors appear
+vim.o.clipboard = "unnamedplus" -- yank and paste use the macOS clipboard
 
 -- After nvim-treesitter is installed or updated, update its parsers to match
 -- (must be set before vim.pack.add, which triggers it)
